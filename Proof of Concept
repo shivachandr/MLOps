@@ -1,0 +1,109 @@
+import asyncio
+import time
+import random
+from typing import List
+from fastapi import FastAPI, Request, Response, HTTPException, status
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="Scalable NLP Intent Service", version="1.0.0")
+
+# --- 1. PYDANTIC SCHEMAS FOR STRICT VALIDATION ---
+class TextPayload(BaseModel):
+    # Enforce constraints directly at the data entry gateway
+    text: str = Field(..., min_length=1, max_length=500, description="The raw user query to classify.")
+
+    class Config:
+        json_schema_extra = {
+            "example": {"text": "Hey, I need to check my account balance."}
+        }
+
+class BatchTextPayload(BaseModel):
+    queries: List[TextPayload] = Field(..., min_items=1, max_items=32, description="Batch of queries up to 32 items.")
+
+class PredictionResult(BaseModel):
+    text: str
+    intent: str
+    confidence: float
+
+# --- 2. MOCK ML INFERENCE CORE ---
+async def simulate_model_inference(text: str) -> dict:
+    """
+    Simulates transformer model inference (e.g., BERT/RoBERTa).
+    Using asyncio.sleep ensures the event loop is not blocked during execution.
+    """
+    # Simulate realistic network/compute latency (50ms to 150ms)
+    await asyncio.sleep(random.uniform(0.05, 0.15))
+    
+    # Simulate a potential model-level processing failure
+    if "error_trigger" in text.lower():
+        raise ValueError("Internal tensor dimension mismatch during inference.")
+        
+    intents = ["check_balance", "book_flight", "greet", "technical_support", "out_of_scope"]
+    return {
+        "intent": random.choice(intents),
+        "confidence": round(random.uniform(0.75, 0.99), 4)
+    }
+
+# --- 3. API MANAGEMENT MIDDLEWARE (LATENCY TRACKING) ---
+@app.middleware("http")
+async def add_performance_metrics_header(request: Request, call_next):
+    start_time = time.perf_counter()
+    
+    # Process the request down the line
+    response: Response = await call_next(request)
+    
+    process_time = time.perf_counter() - start_time
+    # Inject latency into headers for tracking tools (Prometheus/DataDog) to scrape
+    response.headers["X-Inference-Latency-Sec"] = f"{process_time:.4f}"
+    return response
+
+# --- 4. ENDPOINTS ---
+@app.post(
+    "/v1/predict", 
+    response_model=PredictionResult, 
+    status_code=status.HTTP_200_OK,
+    summary="Predict single text intent"
+)
+async def predict_single(payload: TextPayload):
+    try:
+        result = await simulate_model_inference(payload.text)
+        return {
+            "text": payload.text,
+            "intent": result["intent"],
+            "confidence": result["confidence"]
+        }
+    except ValueError as e:
+        # Graceful handling of internal model exceptions
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Model Inference Error: {str(e)}"
+        )
+
+@app.post(
+    "/v1/predict/batch", 
+    response_model=List[PredictionResult], 
+    status_code=status.HTTP_200_OK,
+    summary="Predict batch of text intents concurrently"
+)
+async def predict_batch(payload: BatchTextPayload):
+    """
+    Leverages asyncio.gather to resolve the entire batch concurrently,
+    dramatically reducing total turnaround time compared to a standard for-loop.
+    """
+    try:
+        # Create an async task list out of the payload array
+        tasks = [simulate_model_inference(item.text) for item in payload.queries]
+        
+        # Execute all tasks concurrently across the single-threaded event loop
+        raw_results = await asyncio.gather(*tasks, return_exceptions=False)
+        
+        # Zip inputs and outputs together cleanly
+        return [
+            PredictionResult(text=payload.queries[i].text, intent=res["intent"], confidence=res["confidence"])
+            for i, res in enumerate(raw_results)
+        ]
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Batch Processing Failed: {str(e)}"
+        )
